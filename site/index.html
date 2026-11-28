@@ -856,6 +856,8 @@ var STRINGS = {
     fx_no_key_hint: 'Add a currency lookup API key in Settings to convert colones automatically.',
     fx_error_hint: 'Could not look up that day’s exchange rate — try again, or enter the price in $ instead.',
     err_price_conversion_pending: 'Wait for the colones price to finish converting to dollars before saving (or switch it to $).',
+    toast_so_saved_fx_pending: 'Saved. The colones price will be converted to dollars automatically once the exchange rate is available.',
+    fx_pending_hint: 'Saved in colones — will convert to $ when the exchange rate is available.',
 
     err_local_save_failed: 'Could not save to this browser’s storage — your changes may be lost on reload.',
     toast_conflict: 'Someone else just saved a change — refreshing with the latest data.',
@@ -1145,6 +1147,8 @@ var STRINGS = {
     fx_no_key_hint: 'Agrega una clave API de tipo de cambio en Configuración para convertir colones automáticamente.',
     fx_error_hint: 'No se pudo buscar el tipo de cambio de ese día — intenta de nuevo, o ingresa el precio en $ en su lugar.',
     err_price_conversion_pending: 'Espera a que el precio en colones termine de convertirse a dólares antes de guardar (o cámbialo a $).',
+    toast_so_saved_fx_pending: 'Guardada. El precio en colones se convertirá a dólares automáticamente cuando el tipo de cambio esté disponible.',
+    fx_pending_hint: 'Guardado en colones — se convertirá a $ cuando el tipo de cambio esté disponible.',
 
     err_local_save_failed: 'No se pudo guardar en el almacenamiento de este navegador — tus cambios podrían perderse al recargar.',
     toast_conflict: 'Alguien más acaba de guardar un cambio — actualizando con los datos más recientes.',
@@ -1290,6 +1294,42 @@ function fetchHistoricalRate(dateISO){
     }).catch(function(err){ reject({code:'fetch_failed', detail: err}); });
   });
 }
+
+/* A sale line entered in colones whose dollar conversion hasn't happened
+   yet (saved while the exchange-rate lookup was unavailable). It's stored
+   with unit_price 0 plus the original colones amount, and converted later
+   by convertPendingCrcLines() using the rate for the order's own date. */
+function isPendingCrcLine(li){
+  return li && li.enteredCurrency === 'CRC' && Number(li.enteredAmountCrc) > 0 && !(Number(li.unitPrice) > 0);
+}
+var fxPendingRunning = false;
+function convertPendingCrcLines(){
+  if(fxPendingRunning || !state || !state.soLineItems) return;
+  var pending = state.soLineItems.filter(isPendingCrcLine);
+  if(!pending.length) return;
+  fxPendingRunning = true;
+  var byDate = {};
+  pending.forEach(function(li){
+    var so = byId(state.salesOrders, li.soId);
+    var d = (so && so.date) || todayISO();
+    (byDate[d] = byDate[d] || []).push(li);
+  });
+  var changed = false;
+  Promise.all(Object.keys(byDate).map(function(d){
+    return fetchHistoricalRate(d).then(function(rate){
+      byDate[d].forEach(function(li){
+        if(!isPendingCrcLine(li)) return;
+        li.unitPrice = Number(li.enteredAmountCrc) / rate;
+        changed = true;
+      });
+    }).catch(function(){ /* still unavailable — try again next load / when back online */ });
+  })).then(function(){
+    fxPendingRunning = false;
+    if(changed) persist();
+  });
+}
+window.addEventListener('online', function(){ convertPendingCrcLines(); });
+setInterval(function(){ convertPendingCrcLines(); }, 10 * 60 * 1000);
 
 /* ------------------------------ utils --------------------------------- */
 
@@ -1904,6 +1944,7 @@ function loadAllFromSupabase(){
     isAdmin = !!(currentProfile && currentProfile.is_admin);
     isSeller = !!(currentProfile && currentProfile.is_seller);
     currentUserName = (currentProfile && currentProfile.display_name) || (currentSession.user.email || '').split('@')[0];
+    setTimeout(convertPendingCrcLines, 1500);
     return Promise.all([
       refreshVariantStock().catch(function(){ /* stock stays at whatever it was (likely empty) — not fatal */ }),
       refreshPOLineRemaining().catch(function(){ /* same — stays empty rather than failing the whole load */ })
@@ -3360,7 +3401,7 @@ function openSOModal(existing){
   var customerId = existing ? existing.customerId : '';
   var lines = existing
     ? state.soLineItems.filter(function(li){ return li.soId === existing.id; }).map(function(li){
-        return { _lineId: li.id, _origVariantId: li.variantId, variantId: li.variantId, qty: li.qty, unitPrice: li.unitPrice,
+        return { _lineId: li.id, _origVariantId: li.variantId, variantId: li.variantId, qty: li.qty, unitPrice: isPendingCrcLine(li) ? '' : li.unitPrice,
           sourceSupplierId: li.sourceSupplierId || '',
           _priceCurrency: li.enteredCurrency === 'CRC' ? 'CRC' : 'USD',
           _crcRaw: li.enteredCurrency === 'CRC' && li.enteredAmountCrc != null ? String(li.enteredAmountCrc) : '' };
@@ -3442,7 +3483,7 @@ function openSOModal(existing){
           setFxHint(i, tf('fx_rate_hint', { usd: fmtMoney(usd), rate: rate.toLocaleString(undefined,{maximumFractionDigits:2}), date: dateVal }));
           syncTotal();
         }).catch(function(err){
-          setFxHint(i, (err && err.code === 'no_key') ? t('fx_no_key_hint') : t('fx_error_hint'));
+          setFxHint(i, ((err && err.code === 'no_key') ? t('fx_no_key_hint') : t('fx_error_hint')) + ' ' + t('fx_pending_hint'));
         });
       }
       /* Type-to-filter customer field, same interaction pattern as the
@@ -3709,6 +3750,7 @@ function openSOModal(existing){
 
       var lineWrap = el.querySelector('#line-wrap');
       if(state.customers.length) renderLines();
+      lines.forEach(function(l, i){ if(l._priceCurrency === 'CRC' && l._crcRaw && (l.unitPrice === '' || l.unitPrice == null)) convertLineNow(i); });
       var cusPickerWrap = el.querySelector('#so-customer');
       if(cusPickerWrap) attachCustomerPicker(cusPickerWrap.closest('.variant-picker'));
       ensureOrderRate();
@@ -3766,9 +3808,10 @@ function openSOModal(existing){
         if(!customerId){ setError(t('err_select_customer')); return; }
         var validLines = lines.filter(function(l){ return l.variantId && Number(l.qty) > 0; });
         if(!validLines.length){ setError(t('err_add_line_qty')); return; }
-        if(validLines.some(function(l){ return l._priceCurrency === 'CRC' && (l.unitPrice === '' || l.unitPrice == null); })){
-          setError(t('err_price_conversion_pending')); return;
-        }
+        /* A colones price that couldn't be converted yet is saved anyway (as
+           its colones amount, $0 for now) and converted automatically later
+           by convertPendingCrcLines() once the exchange rate is available. */
+        var fxPending = validLines.some(function(l){ return l._priceCurrency === 'CRC' && l._crcRaw !== '' && l._crcRaw != null && Number(l._crcRaw) > 0 && (l.unitPrice === '' || l.unitPrice == null); });
         var newStatus = el.querySelector('#so-status').value;
         var rec = existing || { id: uid('so') };
         rec.orderKind = 'sale';
@@ -3814,7 +3857,8 @@ function openSOModal(existing){
         }
 
         close(); persist();
-        toast(existing ? t('toast_so_updated') : t('toast_so_created'));
+        toast(fxPending ? t('toast_so_saved_fx_pending') : (existing ? t('toast_so_updated') : t('toast_so_created')));
+        if(fxPending) setTimeout(convertPendingCrcLines, 3000);
       });
     }
   });
